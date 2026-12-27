@@ -227,6 +227,313 @@ MODEL_FORMATS = [
     ("paddle", "PaddlePaddle"),
 ]
 
+YOLO_VERSIONS = {  # versi: (pola nama bobot, huruf ukuran nano..ekstra)
+    "YOLOv5 (u)": ("yolov5%su.pt", "nsmlx"),
+    "YOLOv6 (dari nol)": ("yolov6%s.yaml", "nsmlx"),
+    "YOLOv8": ("yolov8%s.pt", "nsmlx"),
+    "YOLOv9": ("yolov9%s.pt", "tsmce"),
+    "YOLOv10": ("yolov10%s.pt", "nsmlx"),
+    "YOLO11": ("yolo11%s.pt", "nsmlx"),
+}
+
+# (id, label, tombol bawaan)
+ACTIONS = [
+    ("prev", "Gambar sebelumnya", ["a", "left", "prior"]),
+    ("next", "Gambar berikutnya", ["d", "right", "next"]),
+    ("review", "Reviewed & lanjut", ["space", "return", "kp_enter"]),
+    ("unrev", "Ke gambar belum reviewed", ["n"]),
+    ("auto", "Auto-label gambar ini", ["r"]),
+    ("background", "Tandai background & lanjut", ["b"]),
+    ("del_box", "Hapus box (terpilih / di bawah kursor)", ["delete", "x", "backspace"]),
+    ("clear_boxes", "Hapus semua box", ["Ctrl+delete"]),
+    ("box_class", "Ganti kelas box (lalu tekan index 0-9)", ["e"]),
+    ("copy_prev", "Salin box gambar sebelumnya", ["c"]),
+    ("fit", "Paskan gambar", ["f", "0"]),
+    ("hide", "Sembunyikan box", ["h"]),
+    ("cross", "Garis bantu", ["g"]),
+    ("box_next", "Box berikutnya", ["tab"]),
+    ("box_back", "Box sebelumnya", ["Shift+tab"]),
+    ("zoom_in", "Zoom masuk", ["plus", "equal", "kp_add"]),
+    ("zoom_out", "Zoom keluar", ["minus", "kp_subtract"]),
+    ("del_img", "Hapus gambar terpilih", ["Shift+delete"]),
+    ("restore_img", "Pulihkan gambar terhapus", ["Ctrl+Shift+z"]),
+    ("select_all", "Pilih semua gambar", ["Ctrl+a"]),
+    ("class_order", "Urutan kelas & preset", ["Ctrl+k"]),
+    ("undo", "Undo", ["Ctrl+z"]),
+    ("save", "Simpan", ["Ctrl+s"]),
+]
+MODIFIER_KEYS = ("shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r", "caps_lock", "num_lock")
+
+
+def key_name(e):
+    k = e.keysym.lower()
+    if k == "iso_left_tab":
+        k = "tab"
+    if k.startswith("kp_") and len(k) == 4:
+        k = k[3:]
+    return ("Ctrl+" if e.state & 4 else "") + ("Shift+" if e.state & 1 else "") + k
+
+# ---------------------------------------------------- model YOLOv5 asli (repo ultralytics/yolov5)
+V5_URL = "https://codeload.github.com/ultralytics/yolov5/zip/refs/tags/v7.0"
+
+
+def v5_repo():
+    """Unduh kode YOLOv5 v7.0 sekali saja (butuh internet saat pertama kali)."""
+    base = os.path.join(os.path.expanduser("~"), ".cache", "yolo_autolabeler")
+    repo = os.path.join(base, "yolov5-7.0")
+    if not os.path.exists(os.path.join(repo, "hubconf.py")):
+        import urllib.request
+        import zipfile
+        os.makedirs(base, exist_ok=True)
+        z = os.path.join(base, "yolov5.zip")
+        urllib.request.urlretrieve(V5_URL, z)
+        with zipfile.ZipFile(z) as f:
+            f.extractall(base)
+        os.remove(z)
+    return repo
+
+
+class V5Model:
+    """Membungkus model v5 asli agar predict()-nya sama seperti Ultralytics."""
+
+    def __init__(self, path):
+        import pathlib
+        repo = v5_repo()
+        key = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
+        old, posix = os.environ.get(key), pathlib.PosixPath
+        os.environ[key] = "1"  # checkpoint v5 berupa pickle penuh: muat hanya file yang Anda percaya
+        os.environ["YOLOv5_AUTOINSTALL"] = "false"  # dependensi diurus launcher
+        if os.name == "nt":
+            pathlib.PosixPath = pathlib.WindowsPath  # best.pt hasil training di Linux
+        try:
+            self.m = torch.hub.load(repo, "custom", path=os.path.abspath(path), source="local", verbose=False)
+        finally:
+            pathlib.PosixPath = posix
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        n = self.m.names
+        self.names = dict(n) if isinstance(n, dict) else dict(enumerate(n))
+
+    def predict(self, source, conf=0.25, imgsz=640, iou=0.45, max_det=300, classes=None,
+                agnostic_nms=False, device=None, **_):
+        import cv2
+        import numpy as np
+        from ultralytics.engine.results import Results
+        if device not in (None, ""):
+            self.m.to("cuda:%s" % device if str(device).isdigit() else device)
+        self.m.conf, self.m.iou, self.m.max_det = conf, iou, max_det
+        self.m.classes, self.m.agnostic = classes, agnostic_nms
+        out = []
+        for src in source if isinstance(source, list) else [source]:
+            p = src if isinstance(src, str) else "frame.jpg"
+            im = cv2.imdecode(np.fromfile(src, np.uint8), cv2.IMREAD_COLOR) if isinstance(src, str) else src
+            det = self.m(im[..., ::-1].copy(), size=imgsz).xyxy[0].cpu()
+            out.append(Results(im, path=p, names=self.names, boxes=det))
+        return out
+
+
+def load_model(path):
+    from ultralytics import YOLO
+    try:
+        return YOLO(path)
+    except Exception as first:
+        if not str(path).lower().endswith(".pt"):
+            raise
+        try:
+            return V5Model(path)
+        except Exception as second:
+            raise RuntimeError("Ultralytics: %s\n\nLoader YOLOv5 asli: %s" % (first, second))
+
+# Menjalankan train.py asli YOLOv5 v7.0 dengan penyesuaian untuk library baru.
+V5_TRAIN_SCRIPT = r'''
+import os, sys, glob, runpy, pathlib, types
+import numpy as np
+
+
+class _NoRepo(Exception):
+    pass
+
+
+def _repo(*a, **k):
+    raise _NoRepo()
+
+
+# train.py hanya memakai git untuk info commit; ganti dengan tiruan agar Git tidak wajib
+sys.modules["git"] = types.SimpleNamespace(Repo=_repo, exc=types.SimpleNamespace(InvalidGitRepositoryError=_NoRepo))
+repo = os.environ["V5_REPO"]
+sys.path.insert(0, repo)
+from PIL import ImageFont
+if not hasattr(ImageFont.FreeTypeFont, "getsize"):
+    ImageFont.FreeTypeFont.getsize = lambda self, text: self.getbbox(text)[2:]
+if not hasattr(np, "trapz"):
+    np.trapz = np.trapezoid
+if os.name == "nt":
+    pathlib.PosixPath = pathlib.WindowsPath
+
+if __name__ == "__main__":
+    import json, yaml
+    a = json.loads(sys.argv[1])
+    argv = ["train.py", "--weights", a["model"], "--data", a["data"], "--epochs", str(a["epochs"]),
+            "--imgsz", str(a["imgsz"]), "--batch-size", str(a["batch"]), "--project", a["project"],
+            "--name", a["name"], "--workers", str(a["workers"]), "--patience", str(a["patience"])]
+    if a["device"]:
+        argv += ["--device", a["device"]]
+    if a["freeze"] > 0:
+        argv += ["--freeze", str(a["freeze"])]
+    if a["optimizer"] != "auto":
+        argv += ["--optimizer", a["optimizer"]]
+        with open(os.path.join(repo, "data", "hyps", "hyp.scratch-low.yaml"), encoding="utf-8") as f:
+            hyp = yaml.safe_load(f)
+        hyp["lr0"] = a["lr0"]
+        custom = os.path.join(repo, "hyp.custom.yaml")
+        with open(custom, "w", encoding="utf-8") as f:
+            yaml.safe_dump(hyp, f)
+        argv += ["--hyp", custom]
+    sys.argv = argv
+    runpy.run_path(os.path.join(repo, "train.py"), run_name="__main__")
+    runs = glob.glob(os.path.join(glob.escape(a["project"]), glob.escape(a["name"]) + "*", "weights", "best.pt"))
+    if runs:
+        print("BEST_PT=" + os.path.abspath(max(runs, key=os.path.getmtime)))
+'''
+
+
+def is_v5_legacy(path):
+    """True bila checkpoint dibuat oleh repo YOLOv5 asli (dibaca tanpa menjalankan pickle)."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            data = z.read(next(n for n in z.namelist() if n.endswith("data.pkl")))
+    except Exception:
+        return False
+    return b"models.yolo" in data and b"ultralytics.nn" not in data
+
+MANUAL = [
+("Mulai cepat", """ALUR KERJA DARI NOL
+1. Buka folder: tombol "Buka folder" (Ctrl+O). Bila masih berupa video, pakai "Ekstrak video" dulu.
+2. Atur kelas: Edit > Edit kelas. Satu nama per baris, baris pertama = index 0.
+3. Beri label: tarik mouse di gambar untuk membuat box. Atau pakai model: tombol "Auto-label".
+4. Periksa: tekan Space bila sudah benar, lalu lanjut ke gambar berikutnya.
+5. Ekspor: tombol "Ekspor dataset" (format YOLO).
+6. Latih: tombol "Training".
+7. Pakai model hasil training untuk auto-label gambar baru, lalu ulangi dari langkah 3."""),
+("Labeling", """MEMBUAT DAN MENGUBAH BOX
+- Tarik di area kosong: box baru dengan kelas yang sedang dipilih.
+- Klik box untuk memilih; seret isinya untuk memindah, seret sudutnya untuk mengubah ukuran.
+- Scroll: zoom. Seret dengan klik kanan/tengah: geser. F: paskan gambar.
+- Tombol 1-9: pilih kelas index 0-8 (box terpilih ikut berubah).
+- E lalu 0-9: ganti kelas box terpilih atau box di bawah kursor.
+- Del / X: hapus box. Ctrl+Del: hapus semua box. Ctrl+Z: undo.
+- C: salin box dari gambar sebelumnya. H: sembunyikan box. G: garis bantu.
+
+STATUS GAMBAR
+- BARU: belum punya label.
+- AUTO: dilabel model, belum Anda periksa.
+- REVIEWED: sudah Anda periksa (Space).
+- Background (B): gambar tanpa objek, berguna mengurangi salah deteksi."""),
+("Gambar & video", """EKSTRAK FRAME
+File > Ekstrak frame dari video. "Setiap N frame": pada video 30 fps, N=10 berarti 3 gambar per detik.
+N kecil = banyak gambar yang mirip. N 10-30 biasanya cukup.
+
+HAPUS GAMBAR
+- Shift+Del: hapus gambar aktif.
+- Banyak sekaligus: Ctrl/Shift+klik di daftar, atau Ctrl+A, lalu Shift+Del.
+- Ctrl+Shift+Z: pulihkan (selama aplikasi belum ditutup). File dipindah ke folder _trash."""),
+("Kelas & shortcut", """URUTAN KELAS (Ctrl+K)
+Posisi dalam daftar = index kelas. Pakai Naik, Turun, atau Rotate, lalu Terapkan.
+ID di file label ikut disesuaikan dan label lama dicadangkan di folder _backup.
+Preset: simpan urutan dengan sebuah nama untuk dipakai lagi.
+Setelah urutan berubah, latih ulang model. Evaluasi dan tes video memakai urutan milik model.
+
+SHORTCUT
+Bantuan > Atur shortcut: pilih aksi, klik Ubah, tekan tombol baru.
+Esc, 1-9, dan Ctrl+O tidak bisa diganti. Daftar aktif ada di Bantuan > Pintasan keyboard."""),
+("Auto-label", """- Model > Pilih model (.pt): pilih bobot Anda (v5 asli, v5u, v8, v9, v10, YOLO11).
+- R: auto-label gambar ini. "Semua BARU": hanya yang belum berlabel. "Ulang AUTO": yang belum direview.
+- Confidence minimum: rendah = lebih banyak box (termasuk yang salah), tinggi = lebih sedikit. Awali 0.25.
+- imgsz: ukuran gambar saat diproses. Lebih besar membantu objek kecil, tapi lebih lambat. Umumnya 640.
+Hasil auto-label selalu perlu diperiksa."""),
+("Ekspor dataset", """PENGATURAN
+- Folder keluaran: tempat dataset dibuat.
+- Persen validasi: porsi gambar untuk menguji model, tidak dipakai melatih. Umumnya 20.
+- Hanya REVIEWED: disarankan, agar label yang salah tidak ikut dipelajari.
+- Metode split val:
+  Per video (seimbang) menjaga tiap kelas ada di validasi.
+  Per video (acak) memisahkan video utuh.
+  Acak per gambar tidak disarankan untuk frame video: gambar mirip bocor ke validasi.
+
+FORMAT
+- YOLO: untuk training di aplikasi ini (hasilkan data.yaml). Pilih ini bila ragu.
+- Darknet: YOLOv3/v4. COCO: YOLOX, RT-DETR, Detectron2. VOC: TensorFlow Object Detection.
+Subfolder format yang sudah ada akan dihapus dan dibuat ulang (ada konfirmasi)."""),
+("Training", """PILIHAN CEPAT (tombol di jendela Training)
+- Cepat: uji coba, memastikan dataset benar.
+- Seimbang: titik awal yang umum.
+- Akurat: epoch lebih banyak, lebih lama.
+
+PARAMETER
+- Model dasar: bobot awal. Pakai best.pt Anda untuk melanjutkan, atau pilih versi YOLO untuk mulai baru.
+  Ukuran n < s < m < l < x: makin besar makin akurat, tapi lambat dan butuh memori.
+- data.yaml: hasil ekspor format YOLO.
+- Epochs: berapa kali seluruh data dipelajari.
+- imgsz: ukuran gambar latih (kelipatan 32), umumnya 640.
+- Batch: gambar per langkah. Turunkan (8, 4) bila "out of memory". -1 = otomatis di GPU.
+- lr0: laju belajar awal. Kecil (0.0005) untuk fine-tune. Diabaikan bila optimizer = auto.
+- Optimizer: auto, AdamW, SGD, atau Adam. Bila ragu pilih auto atau AdamW.
+- Freeze: jumlah layer awal yang dibekukan. 10 = backbone; berguna bila data sedikit.
+- Device: kosong = otomatis, 0 = GPU pertama, cpu = tanpa GPU.
+- Folder project / Nama run: lokasi hasil (weights/best.pt).
+- Workers: proses pemuat data. 0-2 aman di Windows.
+- Patience: berhenti bila tidak membaik selama N epoch.
+
+Setelah selesai klik "Pakai bobot terbaik untuk auto-label".
+Model v5 asli otomatis dilatih dengan train.py YOLOv5 v7.0."""),
+("Evaluasi", """Membandingkan model A (lama) dan B (baru) pada data validasi yang sama.
+- data.yaml: pakai split val dari ekspor. Gambar val tidak boleh pernah dipakai melatih kedua model.
+- Confidence: ambang untuk menghitung benar (TP), salah deteksi (FP), dan terlewat (FN).
+- Precision tinggi = jarang salah deteksi. Recall tinggi = jarang terlewat.
+- mAP50 dan mAP50-95: skor gabungan, makin tinggi makin baik.
+Gambar bermasalah bisa dibuka untuk dikoreksi. Belum tersedia untuk model v5 asli."""),
+("Export model", """Mengubah .pt ke format untuk perangkat lain. Belum tersedia untuk model v5 asli.
+
+FORMAT
+- ONNX: paling umum. TensorRT: NVIDIA/Jetson, harus dibangun di perangkat tujuan.
+- OpenVINO: Intel. TFLite: Android. NCNN: ARM. CoreML: Apple.
+
+PENGATURAN
+- imgsz: samakan dengan saat training.
+- FP16 (half): lebih cepat dan kecil, butuh GPU.
+- Dynamic axes: ukuran input bisa berubah (ONNX).
+- Simplify: merapikan graf ONNX, biarkan aktif.
+- INT8: paling kecil, akurasi bisa turun, butuh data.yaml untuk kalibrasi."""),
+("Tes video", """Pilih model, lalu file video atau kamera live, lalu Mulai.
+- Space: jeda. Esc: berhenti. S: simpan frame ke dataset.
+- Confidence: ambang tampil. IoU NMS: ambang menghapus box tumpang tindih.
+- Maks deteksi: batas jumlah box. Proses tiap N frame: menaikkan N meringankan komputer.
+- Kelas: kosong = semua. NMS lintas kelas: satu objek tidak dapat dua kelas.
+Simpan frame yang salah dideteksi, koreksi labelnya, lalu latih ulang."""),
+("Masalah umum", """- Model gagal dimuat: untuk v5 asli, pasang "Dukungan YOLOv5 asli" di launcher.
+- CUDA out of memory: turunkan batch, imgsz, atau pakai model lebih kecil.
+- GPU tidak terpakai: di launcher pilih PyTorch otomatis lalu pasang ulang; periksa driver NVIDIA.
+- Auto-label kosong: turunkan confidence, pastikan modelnya benar.
+- Nama kelas tertukar: buka Urutan kelas (Ctrl+K) dan samakan dengan model."""),
+]
+
+TRAIN_PRESETS = {  # nama: (epochs, batch, patience, optimizer, lr0, freeze)
+    "Cepat": ("10", "8", "5", "auto", "0.0005", "0"),
+    "Seimbang": ("50", "16", "30", "AdamW", "0.0005", "0"),
+    "Akurat": ("150", "16", "50", "auto", "0.0005", "0"),
+}
+TRAIN_TIPS = {
+    "model": "Bobot awal training", "data": "File data.yaml hasil ekspor YOLO",
+    "epochs": "Berapa kali seluruh data dipelajari", "imgsz": "Ukuran gambar latih, umumnya 640",
+    "batch": "Turunkan bila memori habis", "lr0": "Laju belajar awal, diabaikan bila optimizer auto",
+    "optimizer": "Bila ragu pilih auto", "freeze": "10 = bekukan backbone, untuk data sedikit",
+    "device": "Kosong = otomatis", "project": "Folder hasil", "name": "Nama folder run",
+    "workers": "0-2 aman di Windows", "patience": "Berhenti bila tidak membaik",
+}
+
 
 def image_size(path):
     """Ukuran gambar setelah orientasi EXIF (sama dengan yang dipakai saat labeling)."""
@@ -259,6 +566,9 @@ def script_file(script):
 
 
 HELP_TEXT = """PINTASAN KEYBOARD
+  Shift+Del     hapus gambar (pilih banyak: Ctrl/Shift+klik, Ctrl+A)
+  Ctrl+Shift+Z  pulihkan gambar terhapus
+  Ctrl+K        urutan kelas & preset
 
 Navigasi
   A / Left / PageUp     Gambar sebelumnya
@@ -865,6 +1175,7 @@ class VideoTestWindow:
         ttk.Checkbutton(sv, text="Sertakan hasil prediksi sebagai label AUTO", variable=self.v_lbl).pack(side="left", padx=10)
         self.saved_var = tk.StringVar(value="Tersimpan ke dataset: 0 frame")
         ttk.Label(sv, textvariable=self.saved_var, foreground="#0a5").pack(side="left", padx=10)
+        self.app.help_button(sv, "Tes video").pack(side="right")
 
         self.canvas = tk.Canvas(w, bg="#111", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True, pady=(6, 0))
@@ -1054,7 +1365,7 @@ class VideoTestWindow:
         out_path = ""
         try:
             from ultralytics import YOLO
-            model = YOLO(model_path)
+            model = load_model(model_path)
             names = model.names
             nm = names if isinstance(names, dict) else {i: n for i, n in enumerate(names)}
             self.q.put(("names", ",  ".join("%s = %s" % (k, v) for k, v in sorted(nm.items()))))
@@ -1413,6 +1724,8 @@ class App:
 
     # ---------------------------------------------------------------- config
     def load_cfg(self):
+        self.trash_stack = []
+        self.chord = False
         try:
             with open(CFG_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
@@ -1439,6 +1752,22 @@ class App:
         ttk.Style().configure("Accent.TButton", font=("TkDefaultFont", 10, "bold"))
         tb = ttk.Frame(r, padding=(6, 4))
         tb.pack(fill="x", side="top")
+
+        if sys.platform.startswith("linux"):
+            ttk.Style().theme_use("clam")
+        ttk.Style().configure("TButton", padding=(8, 4))
+        flow = ttk.Frame(r, padding=(6, 6, 6, 0))
+        flow.pack(fill="x", side="top", before=tb)
+        for text, fn, tip in (
+                ("1. Buka folder", self.open_folder, "Pilih folder berisi gambar (Ctrl+O)"),
+                ("Ekstrak video", self.extract_frames, "Ubah video menjadi gambar"),
+                ("2. Auto-label", lambda: self.batch_auto("none"), "Label semua gambar BARU dengan model"),
+                ("3. Ekspor dataset", self.export_dialog, "Buat dataset untuk training"),
+                ("4. Training", self.train_dialog, "Latih model"),
+                ("? Buku panduan", self.show_manual, "Penjelasan semua fitur (F1)")):
+            btn = ttk.Button(flow, text=text, command=fn, takefocus=0)
+            btn.pack(side="left", padx=2)
+            Tip(btn, lambda t=tip: t)
 
         def act(fn):   # kembalikan fokus ke kanvas agar Space tidak menekan tombol
             return lambda: (fn(), self.canvas.focus_set())
@@ -1475,12 +1804,14 @@ class App:
         cb.bind("<<ComboboxSelected>>", self.on_filter)
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True, padx=4)
-        self.lb = tk.Listbox(lf, activestyle="none", exportselection=False, takefocus=0)
+        self.lb = tk.Listbox(lf, activestyle="none", exportselection=False, takefocus=0, selectmode="extended")
         sb = ttk.Scrollbar(lf, command=self.lb.yview)
         self.lb.config(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.lb.pack(side="left", fill="both", expand=True)
         self.lb.bind("<<ListboxSelect>>", self.on_list_select)
+        ttk.Button(left, text="Hapus gambar terpilih", command=self.delete_images,
+                   takefocus=0).pack(fill="x", padx=4, pady=(4, 0))
         self.rev_prog = ttk.Progressbar(left, mode="determinate")
         self.rev_prog.pack(fill="x", padx=6, pady=(4, 0))
         self.count_var = tk.StringVar()
@@ -1495,7 +1826,7 @@ class App:
         right.grid(row=0, column=2, sticky="ns")
         right.pack_propagate(False)
 
-        fc = ttk.LabelFrame(right, text="Kelas  (tekan 1-9)")
+        fc = ttk.LabelFrame(right, text="Kelas  (tombol 1-9 = index 0-8)")
         fc.pack(fill="x", padx=4, pady=4)
         self.cls_lb = tk.Listbox(fc, height=6, exportselection=False, takefocus=0, activestyle="none")
         self.cls_lb.pack(fill="x", padx=4, pady=4)
@@ -1519,7 +1850,7 @@ class App:
         ttk.Label(row, text="imgsz:").pack(side="left")
         self.imgsz_var = tk.StringVar(value=str(self.cfg.get("imgsz", "640")))
         ttk.Entry(row, textvariable=self.imgsz_var, width=7).pack(side="left", padx=4)
-        ttk.Button(fa, text="Auto-label gambar ini (R)", command=self.auto_current, takefocus=0).pack(fill="x", padx=4, pady=2)
+        ttk.Button(fa, text="Auto-label gambar ini", command=self.auto_current, takefocus=0).pack(fill="x", padx=4, pady=2)
         ttk.Button(fa, text="Auto-label semua BARU", command=lambda: self.batch_auto("none"), takefocus=0).pack(fill="x", padx=4, pady=2)
         ttk.Button(fa, text="Auto-label ulang semua AUTO", command=lambda: self.batch_auto("auto"), takefocus=0).pack(fill="x", padx=4, pady=2)
 
@@ -1548,7 +1879,7 @@ class App:
         m.add_command(label="Buka folder gambar...", accelerator="Ctrl+O", command=self.open_folder)
         m.add_command(label="Ekstrak frame dari video...", command=self.extract_frames)
         m.add_separator()
-        m.add_command(label="Simpan", accelerator="Ctrl+S", command=self.save_now)
+        m.add_command(label="Simpan", command=self.save_now)
         m.add_command(label="Ekspor dataset (YOLO / Darknet / COCO / VOC)...", command=self.export_dialog)
         m.add_separator()
         m.add_command(label="Keluar", command=self.on_close)
@@ -1556,7 +1887,7 @@ class App:
 
         m = tk.Menu(mb, tearoff=0)
         m.add_command(label="Pilih model (.pt)...", command=self.choose_model)
-        m.add_command(label="Auto-label gambar ini", accelerator="R", command=self.auto_current)
+        m.add_command(label="Auto-label gambar ini", command=self.auto_current)
         m.add_command(label="Auto-label semua yang BARU", command=lambda: self.batch_auto("none"))
         m.add_command(label="Auto-label ulang semua yang AUTO", command=lambda: self.batch_auto("auto"))
         m.add_separator()
@@ -1568,16 +1899,24 @@ class App:
         mb.add_cascade(label="Model", menu=m)
 
         m = tk.Menu(mb, tearoff=0)
-        m.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo_cmd)
-        m.add_command(label="Hapus box terpilih", accelerator="Del", command=self.delete_selected)
-        m.add_command(label="Hapus semua box", accelerator="Ctrl+Del", command=self.clear_boxes)
-        m.add_command(label="Salin box dari gambar sebelumnya", accelerator="C", command=self.copy_prev)
+        m.add_command(label="Undo", command=self.undo_cmd)
+        m.add_command(label="Hapus box terpilih", command=self.delete_selected)
+        m.add_command(label="Hapus semua box", command=self.clear_boxes)
+        m.add_command(label="Salin box dari gambar sebelumnya", command=self.copy_prev)
         m.add_separator()
         m.add_command(label="Edit kelas...", command=self.edit_classes)
+        m.add_command(label="Urutan kelas & preset...", command=self.class_order_dialog)
+        m.add_separator()
+        m.add_command(label="Hapus gambar terpilih", command=self.delete_images)
+        m.add_command(label="Pulihkan gambar terhapus", command=self.restore_images)
         mb.add_cascade(label="Edit", menu=m)
 
         m = tk.Menu(mb, tearoff=0)
+        m.add_command(label="Buku panduan", accelerator="F1", command=self.show_manual)
+        if os.environ.get("YOLO_LAUNCHER"):
+            m.add_command(label="Pasang ulang / ganti library...", command=self.open_setup)
         m.add_command(label="Pintasan keyboard", command=self.show_help)
+        m.add_command(label="Atur shortcut...", command=self.shortcut_dialog)
         mb.add_cascade(label="Bantuan", menu=m)
         self.root.config(menu=mb)
 
@@ -1596,6 +1935,7 @@ class App:
         c.bind("<Button-5>", self.on_wheel)
         c.bind("<Configure>", self.on_resize)
         self.root.bind("<Key>", self.on_key)
+        self.root.bind_all("<F1>", lambda e: self.show_manual())
         self.root.bind("<Control-o>", lambda e: self.open_folder())
 
     # ------------------------------------------------------------ util kecil
@@ -1616,7 +1956,7 @@ class App:
     def refresh_class_list(self):
         self.cls_lb.delete(0, "end")
         for i, n in enumerate(self.classes):
-            self.cls_lb.insert("end", "%d: %s" % (i + 1, n))
+            self.cls_lb.insert("end", "%d: %s" % (i, n))
             self.cls_lb.itemconfig(i, fg=PALETTE[i % len(PALETTE)])
         self.sync_class_sel()
 
@@ -1837,6 +2177,7 @@ class App:
         self.lb.selection_clear(0, "end")
         if 0 <= self.pos < len(self.visible):
             self.lb.selection_set(self.pos)
+            self.lb.selection_anchor(self.pos)
             self.lb.update_idletasks()
             self.lb.see(self.pos)
 
@@ -1867,7 +2208,7 @@ class App:
         if self.busy:
             return
         sel = self.lb.curselection()
-        if sel:
+        if len(sel) == 1:
             self.goto_pos(sel[0])
         self.canvas.focus_set()
 
@@ -1966,6 +2307,7 @@ class App:
             self.set_msg("Gagal membuka %s: %s" % (name, ex))
             self.refresh()
             return
+        self.chord = False
         self.img = im
         self.boxes = read_label_file(self.label_path(name), im.size[0], im.size[1])
         for b in self.boxes:
@@ -2033,6 +2375,8 @@ class App:
         self.redraw()
 
     def on_resize(self, e):
+        if self.img is None:
+            self.redraw_image()
         if self.img is not None:
             if self.autofit:
                 self.fit()
@@ -2046,7 +2390,13 @@ class App:
     def redraw_image(self):
         c = self.canvas
         c.delete("img")
+        c.delete("welcome")
         if self.img is None:
+            if not self.files:
+                c.create_text(c.winfo_width() / 2, c.winfo_height() / 2, tags="welcome", fill="#ddd",
+                              justify="center", font=("TkDefaultFont", 13),
+                              text="Belum ada gambar.\n\nKlik \"1. Buka folder\" untuk mulai,\n"
+                                   "atau tekan F1 untuk membuka buku panduan.")
             return
         cw, ch = c.winfo_width(), c.winfo_height()
         iw, ih = self.img.size
@@ -2283,61 +2633,331 @@ class App:
             fw = None
         if isinstance(fw, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, tk.Spinbox)):
             return
-        k = e.keysym
-        kl = k.lower()
-        ctrl = bool(e.state & 4)
-        shift = bool(e.state & 1)
+        key = key_name(e)
+        kl = key.split("+")[-1]
+        if kl in MODIFIER_KEYS:
+            return
         if kl == "escape":
+            self.chord = False
             self.cancel_job()
             return "break"
         if self.busy:
             return "break"
-        if ctrl:
-            if kl == "z":
-                self.undo_cmd()
-            elif kl == "s":
-                self.save_now()
-            elif kl == "delete":
-                self.clear_boxes()
+        if self.chord:
+            self.chord = False
+            if len(kl) == 1 and kl in "0123456789":
+                self.change_box_class(int(kl))
             else:
-                return
+                self.set_msg("Ganti kelas dibatalkan.")
             return "break"
-        if kl in ("a", "left", "prior"):
-            self.prev_img()
-        elif kl in ("d", "right", "next"):
-            self.next_img()
-        elif kl in ("space", "return", "kp_enter"):
-            self.review_next()
-        elif kl == "n":
-            self.next_unreviewed()
-        elif kl == "r":
-            self.auto_current()
-        elif kl == "b":
-            self.background_next()
-        elif kl in ("delete", "x", "backspace"):
-            self.delete_selected()
-        elif kl == "c":
-            self.copy_prev()
-        elif kl in ("f", "0"):
-            self.fit()
-        elif kl == "h":
-            self.toggle_hide()
-        elif kl == "g":
-            self.cross = not self.cross
-            self.canvas.delete("xh")
-        elif kl in ("tab", "iso_left_tab"):
-            self.cycle_sel(-1 if (shift or kl == "iso_left_tab") else 1)
-        elif kl in ("plus", "equal", "kp_add"):
-            self.zoom_at(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2, 1.25)
-        elif kl in ("minus", "kp_subtract"):
-            self.zoom_at(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2, 1 / 1.25)
+        keys = self.keymap()
+        action = keys.get(key)
+        if action is None and key.startswith("Shift+"):
+            action = keys.get(kl)
+        if action:
+            self.run_action(action)
+        elif len(kl) == 1 and kl in "123456789" and key == kl:
+            self.set_class(int(kl) - 1)
         else:
-            d = k[3:] if k.startswith("KP_") else k
-            if len(d) == 1 and d in "123456789":
-                self.set_class(int(d) - 1)
-            else:
-                return
+            return
         return "break"
+
+    def keymap(self):
+        custom = self.cfg.get("keys", {})
+        return {k: a for a, _, d in ACTIONS for k in custom.get(a, d)}
+
+    def run_action(self, a):
+        cw, ch = self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2
+        {"prev": self.prev_img, "next": self.next_img, "review": self.review_next,
+         "unrev": self.next_unreviewed, "auto": self.auto_current, "background": self.background_next,
+         "del_box": self.delete_box, "clear_boxes": self.clear_boxes, "box_class": self.start_chord,
+         "copy_prev": self.copy_prev, "fit": self.fit, "hide": self.toggle_hide,
+         "cross": self.toggle_cross, "box_next": lambda: self.cycle_sel(1),
+         "box_back": lambda: self.cycle_sel(-1),
+         "zoom_in": lambda: self.zoom_at(cw, ch, 1.25), "zoom_out": lambda: self.zoom_at(cw, ch, 1 / 1.25),
+         "del_img": self.delete_images, "restore_img": self.restore_images,
+         "select_all": lambda: self.lb.selection_set(0, "end"),
+         "class_order": self.class_order_dialog, "undo": self.undo_cmd, "save": self.save_now}[a]()
+
+    def toggle_cross(self):
+        self.cross = not self.cross
+        self.canvas.delete("xh")
+
+    # ------------------------------------------------------- aksi pada box
+    def target_box(self):
+        """Index box terpilih; bila tidak ada, box terkecil di bawah kursor."""
+        if 0 <= self.sel < len(self.boxes):
+            return self.sel
+        x, y = self.to_img(self.root.winfo_pointerx() - self.canvas.winfo_rootx(),
+                           self.root.winfo_pointery() - self.canvas.winfo_rooty())
+        hit = [((b["x2"] - b["x1"]) * (b["y2"] - b["y1"]), i) for i, b in enumerate(self.boxes)
+               if b["x1"] <= x <= b["x2"] and b["y1"] <= y <= b["y2"]]
+        return min(hit)[1] if hit else -1
+
+    def delete_box(self):
+        i = self.target_box()
+        if i >= 0:
+            self.sel = i
+            self.delete_selected()
+
+    def start_chord(self):
+        if self.target_box() < 0:
+            self.set_msg("Pilih box atau arahkan kursor ke box dulu.")
+            return
+        self.chord = True
+        self.set_msg("Ganti kelas: tekan index 0-9 (Esc batal)")
+
+    def change_box_class(self, idx):
+        i = self.target_box()
+        if i < 0 or idx >= len(self.classes):
+            self.set_msg("Index %d tidak ada." % idx)
+            return
+        self.sel = i
+        self.set_class(idx)
+        self.set_msg("Box diganti ke %d: %s" % (idx, self.classes[idx]))
+
+    # -------------------------------------------------------- atur shortcut
+    def shortcut_dialog(self):
+        w = tk.Toplevel(self.root)
+        w.title("Atur shortcut")
+        w.transient(self.root)
+        w.grab_set()
+        keys = self.cfg.setdefault("keys", {})
+        lb = tk.Listbox(w, width=70, height=len(ACTIONS), exportselection=False)
+        lb.pack(padx=8, pady=8)
+        info = tk.StringVar(value="Pilih aksi, klik Ubah, lalu tekan tombol baru.")
+        ttk.Label(w, textvariable=info).pack()
+        wait = [None]
+
+        def get(a, d):
+            return keys.get(a, d)
+
+        def show(sel=0):
+            lb.delete(0, "end")
+            for a, label, d in ACTIONS:
+                lb.insert("end", "%-42s %s" % (label, ", ".join(get(a, d)) or "-"))
+            lb.selection_set(sel)
+
+        def change():
+            c = lb.curselection()
+            if c:
+                wait[0] = c[0]
+                info.set("Tekan tombol baru... (Esc batal)")
+                w.focus_set()
+
+        def capture(e):
+            if wait[0] is None:
+                return
+            key = key_name(e)
+            kl = key.split("+")[-1]
+            if kl in MODIFIER_KEYS:
+                return "break"
+            i, wait[0] = wait[0], None
+            if kl == "escape" or key in "123456789" or key == "Ctrl+o":
+                info.set("Dibatalkan (Esc, 1-9, dan Ctrl+O sudah dipakai).")
+                return "break"
+            # tombol yang sama dilepas dari aksi lain agar tidak bentrok
+            for a, _, d in ACTIONS:
+                if key in get(a, d):
+                    keys[a] = [k for k in get(a, d) if k != key]
+            keys[ACTIONS[i][0]] = [key]
+            self.save_cfg()
+            info.set("Tersimpan: %s" % key)
+            show(i)
+            return "break"
+
+        def reset():
+            keys.clear()
+            self.save_cfg()
+            show()
+
+        row = ttk.Frame(w)
+        row.pack(pady=8)
+        ttk.Button(row, text="Ubah", command=change, takefocus=0).pack(side="left", padx=4)
+        ttk.Button(row, text="Kembalikan bawaan", command=reset, takefocus=0).pack(side="left", padx=4)
+        lb.config(font="TkFixedFont")
+        lb.bind("<Double-Button-1>", lambda e: change())
+        w.bind("<Key>", capture)
+        lb.bind("<Key>", capture)
+        show()
+
+    # ----------------------------------------------------------- hapus gambar
+    def delete_images(self):
+        if self.busy or self.cur < 0:
+            return
+        sel = list(self.lb.curselection())
+        full = [self.visible[i] for i in sel] if len(sel) > 1 else [self.cur]
+        names = [self.files[i] for i in full]
+        if len(names) > 1 and not messagebox.askyesno(
+                "Hapus gambar", "Hapus %d gambar beserta labelnya?\n(Bisa dipulihkan: Ctrl+Shift+Z)" % len(names)):
+            return
+        self.save_current()
+        trash = os.path.join(self.root_dir, "_trash", str(time.time_ns()))
+        os.makedirs(os.path.join(trash, "labels"), exist_ok=True)
+        batch, failed = [], 0
+        for n in names:
+            src = os.path.join(self.img_dir, n)
+            try:
+                shutil.move(src, os.path.join(trash, n))
+            except OSError:
+                failed += 1
+                continue
+            moves = [(os.path.join(trash, n), src)]
+            lp = self.label_path(n)
+            if os.path.exists(lp):
+                dst = os.path.join(trash, "labels", os.path.basename(lp))
+                # label dipakai bersama bila ada gambar lain bernama sama (a.jpg & a.png)
+                stem = os.path.splitext(n)[0]
+                shared = any(f != n and os.path.splitext(f)[0] == stem for f in self.files)
+                (shutil.copy2 if shared else shutil.move)(lp, dst)
+                moves.append((dst, lp))
+            batch.append((n, self.state.pop(n, None), moves))
+            self.files.remove(n)
+        if batch:
+            self.trash_stack.append((self.img_dir, batch))
+        self._reload_list(self.pos)
+        self.set_msg("%d gambar dihapus%s. Ctrl+Shift+Z untuk memulihkan." % (
+            len(batch), ", %d gagal" % failed if failed else ""))
+
+    def restore_images(self):
+        if self.busy or not self.trash_stack or self.trash_stack[-1][0] != self.img_dir:
+            return
+        self.save_current()
+        _, batch = self.trash_stack.pop()
+        for n, st, moves in batch:
+            for now, orig in moves:
+                if not os.path.exists(orig):
+                    shutil.move(now, orig)
+            self.files.append(n)
+            if st:
+                self.state[n] = st
+        self.files.sort(key=natural_key)
+        self._reload_list(self.pos)
+        self.set_msg("%d gambar dipulihkan." % len(batch))
+
+    def _reload_list(self, pos):
+        self.state_dirty = True
+        self.cur = -1
+        self.img = None
+        self.dirty = False
+        self.visible = self.compute_visible()
+        self.fill_list()
+        self.update_counts()
+        self.show_pos(max(0, pos))
+        self.save_state()
+
+    # ------------------------------------------------------------ urutan kelas
+    def class_order_dialog(self):
+        if self.busy or not self.root_dir:
+            messagebox.showinfo("Urutan kelas", "Buka folder gambar dulu.")
+            return
+        w = tk.Toplevel(self.root)
+        w.title("Urutan kelas & preset")
+        w.transient(self.root)
+        w.grab_set()
+        items = list(self.classes)
+        ttk.Label(w, text="Posisi = ID kelas. Label yang sudah ada ikut disesuaikan.").pack(padx=8, pady=6)
+        lb = tk.Listbox(w, width=40, height=10, exportselection=False)
+        lb.pack(padx=8)
+
+        def show(sel=0):
+            lb.delete(0, "end")
+            for i, n in enumerate(items):
+                lb.insert("end", "%d: %s" % (i, n))
+            lb.selection_set(sel)
+
+        def move(d):
+            c = lb.curselection()
+            if c and 0 <= c[0] + d < len(items):
+                i, j = c[0], c[0] + d
+                items[i], items[j] = items[j], items[i]
+                show(j)
+
+        def rotate():
+            items.append(items.pop(0))
+            show()
+
+        row = ttk.Frame(w)
+        row.pack(pady=4)
+        for text, cmd in (("Naik", lambda: move(-1)), ("Turun", lambda: move(1)), ("Rotate", rotate)):
+            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=2)
+
+        presets = self.cfg.setdefault("presets", {})
+        pv = tk.StringVar()
+        pf = ttk.LabelFrame(w, text="Preset", padding=4)
+        pf.pack(fill="x", padx=8, pady=4)
+        cb = ttk.Combobox(pf, textvariable=pv, values=sorted(presets))
+        cb.pack(fill="x")
+
+        def use(e=None):
+            p = presets.get(pv.get())
+            if p:
+                # kelas di luar preset ditaruh di akhir agar tidak ada label yang hilang
+                have = {x.lower(): x for x in items}
+                new = [have.get(x.lower(), x) for x in p]
+                low = {x.lower() for x in new}
+                items[:] = new + [x for x in items if x.lower() not in low]
+                show()
+
+        def save_preset():
+            if pv.get().strip():
+                presets[pv.get().strip()] = list(items)
+                cb.config(values=sorted(presets))
+                self.save_cfg()
+
+        def del_preset():
+            presets.pop(pv.get(), None)
+            pv.set("")
+            cb.config(values=sorted(presets))
+            self.save_cfg()
+
+        cb.bind("<<ComboboxSelected>>", use)
+        ttk.Button(pf, text="Simpan preset (ketik nama di atas)", command=save_preset).pack(side="left", pady=4)
+        ttk.Button(pf, text="Hapus preset", command=del_preset).pack(side="right", pady=4)
+
+        def ok():
+            try:
+                self.apply_class_order(items)
+            except OSError as ex:
+                messagebox.showerror("Urutan kelas", "Gagal: %s\nCadangan label ada di folder _backup." % ex, parent=w)
+                return
+            w.destroy()
+        ttk.Button(w, text="Terapkan", command=ok).pack(pady=8)
+        show()
+
+    def apply_class_order(self, new):
+        self.save_current()
+        mapping = {i: new.index(n) for i, n in enumerate(self.classes) if n in new}
+        if any(k != v for k, v in mapping.items()):
+            parts = self.lbl_dir.split(os.sep)
+            top = self.lbl_dir
+            if "labels" in parts:
+                top = os.sep.join(parts[:len(parts) - parts[::-1].index("labels")])
+            backup = os.path.join(self.root_dir, "_backup", "labels_%d" % time.time_ns())
+            shutil.copytree(top, backup)
+            for d, _, fs in os.walk(top):
+                for f in fs:
+                    if not f.endswith(".txt") or f == "classes.txt":
+                        continue
+                    p = os.path.join(d, f)
+                    with open(p, "r", encoding="utf-8") as fh:
+                        lines = fh.read().splitlines()
+                    out = []
+                    for line in lines:
+                        t = line.split()
+                        if t and t[0].isdigit():
+                            t[0] = str(mapping.get(int(t[0]), int(t[0])))
+                        out.append(" ".join(t))
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write("".join(x + "\n" for x in out))
+        self.classes = list(new)
+        self.classes_user = True
+        self.cur_cls = 0
+        self.save_classes()
+        self.refresh_class_list()
+        if self.cur >= 0:
+            self.load_current()
+        self.set_msg("Urutan kelas diterapkan.")
 
     # ------------------------------------------------------------ edit box
     def cycle_sel(self, step):
@@ -2427,12 +3047,77 @@ class App:
             w.destroy()
         ttk.Button(w, text="Simpan", command=ok).pack(pady=8)
 
+    def show_manual(self, topic=0):
+        w = getattr(self, "manual_win", None)
+        if w is not None and w.winfo_exists():
+            w.destroy()
+        w = self.manual_win = tk.Toplevel(self.root)
+        w.title("Buku panduan")
+        w.geometry("900x600")
+        left = ttk.Frame(w, padding=6)
+        left.pack(side="left", fill="y")
+        query = tk.StringVar()
+        ttk.Label(left, text="Cari:").pack(anchor="w")
+        ttk.Entry(left, textvariable=query).pack(fill="x")
+        lb = tk.Listbox(left, width=22, exportselection=False, activestyle="none")
+        lb.pack(fill="y", expand=True, pady=4)
+        text = tk.Text(w, wrap="word", padx=14, pady=10, font="TkDefaultFont", spacing3=3)
+        sb = ttk.Scrollbar(w, command=text.yview)
+        text.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        shown = []
+
+        def show(e=None):
+            sel = lb.curselection()
+            if sel:
+                title, body = MANUAL[shown[sel[0]]]
+                text.config(state="normal")
+                text.delete("1.0", "end")
+                text.insert("1.0", title.upper() + "\n\n" + body)
+                text.config(state="disabled")
+
+        def fill(*_):
+            q = query.get().lower()
+            shown[:] = [i for i, (t, b) in enumerate(MANUAL) if q in (t + b).lower()]
+            lb.delete(0, "end")
+            for i in shown:
+                lb.insert("end", MANUAL[i][0])
+            if shown:
+                lb.selection_set(shown.index(topic) if topic in shown and not q else 0)
+                show()
+        lb.bind("<<ListboxSelect>>", show)
+        query.trace_add("write", fill)
+        fill()
+        # dialog lain memakai grab; ambil alih agar panduan tetap bisa diklik
+        previous = w.grab_current()
+        if previous is not None:
+            w.grab_set()
+            w.bind("<Destroy>", lambda e: e.widget is w and previous.winfo_exists() and previous.grab_set())
+
+    def help_button(self, parent, title):
+        topic = [t for t, _ in MANUAL].index(title)
+        return ttk.Button(parent, text="? Panduan", command=lambda: self.show_manual(topic), takefocus=0)
+
+    def open_setup(self):
+        if not messagebox.askyesno("Pasang ulang library", "Aplikasi akan ditutup lalu launcher dibuka. Lanjut?"):
+            return
+        exe = os.environ["YOLO_LAUNCHER"]
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        self.on_close()
+        try:
+            self.root.winfo_exists()  # masih ada bila pengguna batal menutup
+        except tk.TclError:
+            subprocess.Popen([exe, "--setup"], env=env)
+
     def show_help(self):
         w = tk.Toplevel(self.root)
         w.title("Pintasan keyboard")
         t = tk.Text(w, width=78, height=38, wrap="word")
         t.pack(fill="both", expand=True, padx=6, pady=6)
-        t.insert("1.0", HELP_TEXT)
+        now = "".join("  %-40s %s\n" % (label, ", ".join(self.cfg.get("keys", {}).get(a, d)) or "-")
+                      for a, label, d in ACTIONS)
+        t.insert("1.0", "SHORTCUT AKTIF\n" + now + "\n" + HELP_TEXT)
         t.config(state="disabled")
 
     # ---------------------------------------------------------------- model
@@ -2472,7 +3157,7 @@ class App:
         self.root.config(cursor="watch")
         self.root.update_idletasks()
         try:
-            self.model = YOLO(self.model_path)
+            self.model = load_model(self.model_path)
         except Exception as ex:
             self.root.config(cursor="")
             messagebox.showerror("Gagal memuat model", str(ex))
@@ -2499,6 +3184,8 @@ class App:
         conf/imgsz dibaca di thread utama (Tk tidak aman dipanggil dari thread lain)."""
         res = self.model.predict(paths, conf=conf, imgsz=imgsz, verbose=False)
         out = []
+        ids = {n.lower(): i for i, n in enumerate(self.classes)}
+        names = self.model.names
         for r in res:
             bl = []
             if r.boxes is not None and len(r.boxes):
@@ -2506,7 +3193,7 @@ class App:
                 cl = r.boxes.cls.cpu().numpy()
                 cf = r.boxes.conf.cpu().numpy()
                 for (x1, y1, x2, y2), c, p in zip(xyxy, cl, cf):
-                    bl.append({"cls": int(c), "x1": float(x1), "y1": float(y1),
+                    bl.append({"cls": ids.get(str(names[int(c)]).lower(), int(c)), "x1": float(x1), "y1": float(y1),
                                "x2": float(x2), "y2": float(y2), "conf": float(p)})
             h, w = r.orig_shape[0], r.orig_shape[1]
             out.append((bl, (int(w), int(h))))
@@ -2797,6 +3484,7 @@ class App:
             mode_key = [k for k, lab in SPLIT_MODES if lab == smode.get()][0]
             self.do_export(o, frac, only.get(), mode_key, fmts)
         ttk.Button(f, text="Ekspor", command=go).grid(row=6, column=1, pady=8)
+        self.help_button(f, "Ekspor dataset").grid(row=6, column=2, sticky="e")
 
     def _tick(self, total):
         self._exp_i += 1
@@ -3210,6 +3898,7 @@ class App:
             self.eval_data = []
             self.run_job("Evaluasi model", EVAL_SCRIPT, args, on_line=self._eval_line, on_done=self._eval_done)
         ttk.Button(f, text="Jalankan evaluasi", command=go).grid(row=len(rows) + 1, column=1, pady=8)
+        self.help_button(f, "Evaluasi").grid(row=len(rows) + 1, column=2, sticky="e")
 
     def _eval_line(self, line):
         if line.startswith("EVAL_JSON="):
@@ -3380,6 +4069,7 @@ class App:
             self.run_job("Export model", EXPORT_SCRIPT, args,
                          on_line=self._export_line, on_done=self._export_done)
         ttk.Button(f, text="Export", command=go).grid(row=10, column=1, pady=8)
+        self.help_button(f, "Export model").grid(row=10, column=2, sticky="e")
 
     def _export_line(self, line):
         if line.startswith("EXPORT_PATH="):
@@ -3429,7 +4119,9 @@ class App:
                 ("Workers (0-2 aman di Windows; kecil = hemat RAM):", "workers", False),
                 ("Patience (stop bila tak membaik N epoch):", "patience", False)]
         for i, (lab, key, browse) in enumerate(rows):
-            ttk.Label(f, text=lab).grid(row=i, column=0, sticky="w", pady=1)
+            label = ttk.Label(f, text=lab)
+            label.grid(row=i, column=0, sticky="w", pady=1)
+            Tip(label, lambda t=TRAIN_TIPS[key]: t)
             if browse:
                 PathPicker(f, v[key], "yaml" if key == "data" else "model", self).grid(
                     row=i, column=1, columnspan=2, sticky="we", padx=4, pady=2)
@@ -3438,6 +4130,31 @@ class App:
                              state="readonly", width=12).grid(row=i, column=1, sticky="w", padx=4)
             else:
                 ttk.Entry(f, textvariable=v[key], width=20).grid(row=i, column=1, sticky="w", padx=4)
+        pf = ttk.Frame(w, padding=(8, 4))
+        pf.pack(fill="x")
+        ttk.Label(pf, text="Pilihan cepat:").pack(side="left")
+
+        def preset(values):
+            for key, val in zip(("epochs", "batch", "patience", "optimizer", "lr0", "freeze"), values):
+                v[key].set(val)
+        for name, values in TRAIN_PRESETS.items():
+            ttk.Button(pf, text=name, command=lambda x=values: preset(x)).pack(side="left", padx=3)
+        self.help_button(pf, "Training").pack(side="right")
+        vf = ttk.Frame(w, padding=(8, 0))
+        vf.pack(fill="x")
+        ver = tk.StringVar()
+        size = tk.StringVar(value="s (kecil)")
+        sizes = ["n (nano)", "s (kecil)", "m (sedang)", "l (besar)", "x (ekstra)"]
+
+        def pick(e=None):
+            if ver.get():
+                pat, letters = YOLO_VERSIONS[ver.get()]
+                v["model"].set(pat % letters[sizes.index(size.get())])
+        ttk.Label(vf, text="Atau mulai dari versi YOLO:").pack(side="left")
+        for var, vals in ((ver, list(YOLO_VERSIONS)), (size, sizes)):
+            c = ttk.Combobox(vf, textvariable=var, values=vals, state="readonly", width=20)
+            c.pack(side="left", padx=4, pady=4)
+            c.bind("<<ComboboxSelected>>", pick)
         bf = ttk.Frame(w, padding=(8, 0))
         bf.pack(fill="x")
         self.btn_start = ttk.Button(bf, text="Mulai training", command=lambda: self.start_train(v))
@@ -3461,7 +4178,8 @@ class App:
         if self.tproc is not None:
             return
         a = {k: v[k].get().strip() for k in v}
-        if not os.path.exists(a["model"]) or not os.path.exists(a["data"]):
+        official = a["model"] in [p % c for p, ls in YOLO_VERSIONS.values() for c in ls]
+        if not (official or os.path.exists(a["model"])) or not os.path.exists(a["data"]):
             messagebox.showerror("Training", "File model atau data.yaml tidak ditemukan.")
             return
         try:
@@ -3480,8 +4198,16 @@ class App:
         self.btn_stop.config(state="normal")
         self.btn_usebest.config(state="disabled")
         try:
+            script, env = TRAIN_SCRIPT, dict(os.environ)
+            if is_v5_legacy(args["model"]):
+                self.tlog.insert("end", "Model YOLOv5 asli: memakai train.py YOLOv5 v7.0\n")
+                script = V5_TRAIN_SCRIPT
+                env.update(V5_REPO=v5_repo(), TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="1",
+                           YOLOv5_AUTOINSTALL="false", WANDB_MODE="disabled")
+                for k in ("data", "project", "model"):
+                    args[k] = os.path.abspath(args[k])
             self.tproc = subprocess.Popen(
-                [sys.executable, "-u", script_file(TRAIN_SCRIPT), json.dumps(args)],
+                [sys.executable, "-u", script_file(script), json.dumps(args)], env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 universal_newlines=True, bufsize=1, encoding="utf-8", errors="replace")
         except Exception as ex:
